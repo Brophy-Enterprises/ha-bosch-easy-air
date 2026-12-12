@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -25,11 +26,18 @@ class BoschEasyAirDataUpdateCoordinator(
 ):
     """Coordinate polling EasyAir thermostats."""
 
-    def __init__(self, hass: HomeAssistant, client: EasyAirClient) -> None:
-        """Initialize the coordinator."""
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, client: EasyAirClient
+    ) -> None:
+        """Initialize the coordinator.
+
+        ``entry`` is passed through explicitly: Home Assistant deprecated
+        reading it from a context variable and removes that path in 2026.8.
+        """
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=DEFAULT_SCAN_INTERVAL,
         )
@@ -81,6 +89,18 @@ class BoschEasyAirDataUpdateCoordinator(
         # The command response includes the mode applied by the API. Publish it
         # directly; the regular poll remains responsible for later changes.
         self.async_set_updated_data(updated)
+
+    async def async_set_fan(self, device_id: str, enabled: bool) -> None:
+        """Set the fan setting (on/continuous or auto).
+
+        Nothing is published here, unlike ``async_set_hvac_mode``: the status
+        payload carries no field for the setting, only ``fanstatus`` (whether
+        the blower is running), and the blower takes a moment to react to the
+        write. Faking ``fanstatus`` would put the climate entity's action out
+        of step with reality. The fan switch records the accepted setting as
+        its own state and the regular poll reconciles ``fanstatus``.
+        """
+        await self.client.async_set_fan(device_id, enabled)
 
 
 def _with_hvac_mode(

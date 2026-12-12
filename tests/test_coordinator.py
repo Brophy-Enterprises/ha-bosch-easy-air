@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 from homeassistant.const import UnitOfTemperature
 
@@ -39,17 +40,31 @@ def _thermostat() -> EasyAirThermostat:
     )
 
 
+def _coordinator(
+    data: dict[str, EasyAirThermostat] | None,
+) -> BoschEasyAirDataUpdateCoordinator:
+    """Return a real coordinator over a mocked Home Assistant and client.
+
+    Going through ``__init__`` (rather than ``object.__new__``) keeps these
+    tests honest about what the coordinator needs from Home Assistant, and
+    exercises the explicit ``config_entry`` pass-through.
+    """
+    hass = MagicMock()
+    hass.loop = asyncio.get_running_loop()
+    coordinator = BoschEasyAirDataUpdateCoordinator(hass, Mock(), Mock())
+    coordinator.data = data
+    coordinator.async_set_updated_data = Mock()
+    coordinator.async_request_refresh = AsyncMock()
+    return coordinator
+
+
 class SetHvacModeTest(IsolatedAsyncioTestCase):
     """Verify HVAC mode writes update Home Assistant immediately."""
 
     async def test_successful_command_publishes_requested_mode(self) -> None:
         """Do not overwrite an accepted mode with an immediate stale poll."""
-        coordinator = object.__new__(BoschEasyAirDataUpdateCoordinator)
-        coordinator.client = Mock()
+        coordinator = _coordinator({DEVICE_ID: _thermostat()})
         coordinator.client.async_set_hvac_mode = AsyncMock(return_value="off")
-        coordinator.data = {DEVICE_ID: _thermostat()}
-        coordinator.async_set_updated_data = Mock()
-        coordinator.async_request_refresh = AsyncMock()
 
         await coordinator.async_set_hvac_mode(DEVICE_ID, "off")
 
@@ -62,3 +77,21 @@ class SetHvacModeTest(IsolatedAsyncioTestCase):
         self.assertEqual(updated.hvac_action, "off")
         self.assertIsNone(updated.target_temperature)
         self.assertEqual(updated.raw["mode"], "0")
+
+
+class SetFanTest(IsolatedAsyncioTestCase):
+    """Verify fan writes reach the client without faking the running status."""
+
+    async def test_command_is_forwarded_without_publishing(self) -> None:
+        """``fanstatus`` is the blower's running status, so it is not guessed."""
+        coordinator = _coordinator({DEVICE_ID: _thermostat()})
+        coordinator.client.async_set_fan = AsyncMock()
+
+        await coordinator.async_set_fan(DEVICE_ID, True)
+
+        coordinator.client.async_set_fan.assert_awaited_once_with(DEVICE_ID, True)
+        coordinator.async_set_updated_data.assert_not_called()
+        coordinator.async_request_refresh.assert_not_awaited()
+        # The published state is untouched; the switch owns the optimistic
+        # setting and the next poll reconciles fanstatus.
+        self.assertEqual(coordinator.data[DEVICE_ID], _thermostat())

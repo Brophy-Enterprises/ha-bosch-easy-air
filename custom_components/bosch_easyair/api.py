@@ -181,6 +181,12 @@ class EasyAirThermostat:
     hvac_action: str | None
     available_modes: list[str]
     raw: Mapping[str, Any]
+    # Defaulted fields sit after ``raw`` so existing keyword constructions keep
+    # working; they are populated by ``_parse_thermostat`` like the rest.
+    fan_running: bool | None = None
+    fan_setting: bool | None = None
+    stage: str | None = None
+    power: str | None = None
 
 
 class EasyAirClient:
@@ -640,6 +646,7 @@ def _parse_thermostat(
         raise EasyAirError("BCC thermostat payload is missing gatewayId/device_id")
 
     cool_setpoint, heat_setpoint = _split_temp_pair(raw.get("temp"))
+    current_temperature = _first_float(raw.get("room_temp"), raw.get("roomTemp"))
     current_mode = BCC_TO_HVAC_MODE.get(_as_string(raw.get("mode")) or "")
     target_temperature = cool_setpoint
     if current_mode == "heat":
@@ -654,7 +661,7 @@ def _parse_thermostat(
         serial_number=device_id,
         firmware_version=_as_string(raw.get("firmware")),
         wifi_firmware_version=_as_string(raw.get("wifiFirmware")),
-        current_temperature=_first_float(raw.get("room_temp"), raw.get("roomTemp")),
+        current_temperature=current_temperature,
         target_temperature=target_temperature,
         target_temperature_low=heat_setpoint,
         target_temperature_high=cool_setpoint,
@@ -669,9 +676,19 @@ def _parse_thermostat(
         humidity=_as_int(raw.get("humidity")),
         temperature_unit=_temperature_unit(raw, fallback_temperature_unit),
         hvac_mode=current_mode,
-        hvac_action=_hvac_action(raw, current_mode),
+        hvac_action=_hvac_action(
+            raw,
+            current_mode,
+            current_temperature=current_temperature,
+            heat_setpoint=heat_setpoint,
+            cool_setpoint=cool_setpoint,
+        ),
         available_modes=["off", "cool", "heat", "auto"],
         raw=raw,
+        fan_running=_fan_running(raw),
+        fan_setting=_fan_setting(raw),
+        stage=_as_string(raw.get("stage")),
+        power=_as_string(raw.get("power")),
     )
 
 
@@ -764,32 +781,106 @@ def _temperature_unit(
     return UnitOfTemperature.CELSIUS
 
 
-def _hvac_action(raw: Mapping[str, Any], hvac_mode: str | None) -> str | None:
+def _equipment_running(raw: Mapping[str, Any]) -> bool:
+    """Return whether ``power``/``stage`` show a heat or cool call in progress."""
+    power = _as_string(raw.get("power"))
+    stage = _as_string(raw.get("stage"))
+    return not (power in (None, "0") and stage in (None, "0"))
+
+
+def _hvac_action(
+    raw: Mapping[str, Any],
+    hvac_mode: str | None,
+    *,
+    current_temperature: float | None = None,
+    heat_setpoint: float | None = None,
+    cool_setpoint: float | None = None,
+) -> str | None:
     """Infer HVAC action from BCC status fields.
 
-    Returns ``None`` when the equipment is demonstrably running but the mode
-    cannot say *what* is running -- ``auto`` (the normal HEAT_COOL state for a
-    BCC110) or an unrecognized mode. No captured field distinguishes a heat
-    call from a cool call in auto, and reporting ``idle`` there would contradict
-    the ``power``/``stage`` evidence this function just checked, so an unknown
-    action is reported instead. ``fanstatus`` is still trusted as a positive
-    signal on the way past, since it is the one field that names what is
-    running; if a capture ever shows it set during a heat/cool call it should
-    move below this fallback rather than above it.
+    ``fanstatus`` is the blower's *running* status, not the fan setting: live
+    logbook data shows it tracking ``stage`` 1/0 through a heat call with the
+    fan set to auto. So it only names what is running when nothing else is --
+    a blower turning with no heat/cool call is fan circulation. During a call
+    it is just a side effect of that call and is ignored here.
+
+    In ``auto`` (the normal HEAT_COOL state for a BCC110) no captured field
+    says whether a running call is heating or cooling, so it is inferred from
+    the temperatures: a call only starts once the room reaches one setpoint,
+    so the room is nearer the setpoint being served than the other one. That
+    holds for the whole call unless the deadband is narrower than the
+    thermostat's own swing. Returns ``None`` when the room sits exactly
+    halfway, when a temperature is missing, or for an unrecognized mode;
+    reporting ``idle`` there would contradict the ``power``/``stage`` evidence
+    just checked, so an unknown action is reported instead.
     """
     if hvac_mode == "off":
         return "off"
-    power = _as_string(raw.get("power"))
-    stage = _as_string(raw.get("stage"))
-    if power in (None, "0") and stage in (None, "0"):
-        return "idle"
+    if not _equipment_running(raw):
+        return "fan" if _fan_running(raw) else "idle"
     if hvac_mode == "heat":
         return "heating"
     if hvac_mode == "cool":
         return "cooling"
+    if hvac_mode == "auto":
+        return _auto_call_direction(current_temperature, heat_setpoint, cool_setpoint)
+    return None
+
+
+def _auto_call_direction(
+    current_temperature: float | None,
+    heat_setpoint: float | None,
+    cool_setpoint: float | None,
+) -> str | None:
+    """Return ``heating``/``cooling`` for a running auto-mode call, or ``None``.
+
+    See :func:`_hvac_action` for why the nearer setpoint is the one in use.
+    """
+    if None in (current_temperature, heat_setpoint, cool_setpoint):
+        return None
+    to_heat = abs(current_temperature - heat_setpoint)
+    to_cool = abs(current_temperature - cool_setpoint)
+    if to_heat < to_cool:
+        return "heating"
+    if to_cool < to_heat:
+        return "cooling"
+    return None
+
+
+def _fan_running(raw: Mapping[str, Any]) -> bool | None:
+    """Return whether the blower is currently running, from ``fanstatus``.
+
+    ``None`` means the payload did not include the field.
+    """
     fan_status = _as_string(raw.get("fanstatus"))
     if fan_status == "1":
-        return "fan"
+        return True
+    if fan_status == "0":
+        return False
+    return None
+
+
+def _fan_setting(raw: Mapping[str, Any]) -> bool | None:
+    """Infer the fan setting (``True`` = on/continuous, ``False`` = auto).
+
+    The status payload has no field for the setting that ``/control/fan``
+    writes; it only reports ``fanstatus``, whether the blower is running. Two
+    situations still pin the setting down:
+
+    - blower stopped: the setting must be auto (on would keep it running);
+    - blower running with no heat/cool call: the setting must be on (auto
+      would have stopped it).
+
+    A blower running *during* a call is consistent with either setting, so
+    ``None`` is returned and the caller keeps whatever it last knew. The fan
+    switch relies on this so it can track changes made from the app or the
+    thermostat itself, not only its own writes.
+    """
+    running = _fan_running(raw)
+    if running is False:
+        return False
+    if running is True and not _equipment_running(raw):
+        return True
     return None
 
 

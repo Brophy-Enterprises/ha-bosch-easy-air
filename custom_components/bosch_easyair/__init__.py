@@ -39,7 +39,7 @@ async def async_setup_entry(
         refresh_token=entry.data.get(CONF_REFRESH_TOKEN),
         token_updater=async_update_tokens,
     )
-    coordinator = BoschEasyAirDataUpdateCoordinator(hass, client)
+    coordinator = BoschEasyAirDataUpdateCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
