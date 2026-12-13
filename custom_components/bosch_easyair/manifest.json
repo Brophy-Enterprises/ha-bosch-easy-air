@@ -12,5 +12,5 @@
   "loggers": [
     "custom_components.bosch_easyair"
   ],
-  "version": "0.1.2"
+  "version": "0.2.0"
 }
